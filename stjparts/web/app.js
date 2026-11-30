@@ -615,11 +615,17 @@
     const printerLine = printer.selected
       ? `<span class="pill" style="background:#E3F3E8;color:var(--green)"><span class="dot"></span>${esc(printer.selected)} ready</span>`
       : `<span class="pill" style="background:var(--amber-bg);color:var(--amber)"><span class="dot"></span>${printer.can_print ? 'No Brady printer found' : 'Printing works on the shop PC only'}</span>`;
+    // Lets the person pick the label printer when its Windows name doesn't contain "Brady" or "BMP".
+    const printerPick = printer.can_print && printer.printers.length
+      ? `<label class="field" style="font-weight:400">Label printer<select id="printerPick">
+          ${printer.selected ? '' : '<option value="">Choose the Brady printer…</option>'}
+          ${printer.printers.map((n) => `<option ${n === printer.selected ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>`
+      : '';
     view.innerHTML = `
       <div class="row between">
         <div><a href="#/part/${p.id}" style="font-weight:600;text-decoration:none">‹ Back to part</a>
           <h1>${params.get('new') ? 'Saved. Print a label?' : 'Print label'}</h1><div class="muted">${esc(p.name)} · <span class="mono">${esc(p.part_no)}</span></div></div>
-        ${printerLine}
+        <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end">${printerLine}${printerPick}</div>
       </div>
       <div class="row" style="align-items:flex-start;gap:16px">
         <section class="card" style="flex:1.3 1 520px;min-width:0;display:flex;flex-direction:column;gap:12px">
@@ -649,6 +655,12 @@
           <span class="muted" style="font-size:14px">Printer off or out of tape? The label waits on the home screen and prints when you press Print now.</span>
         </section>
       </div>`;
+    if ($('#printerPick')) $('#printerPick').addEventListener('change', async (e) => {
+      if (!e.target.value) return;
+      await api('/printer', { method: 'PUT', body: { name: e.target.value } });
+      toast('Labels will print on ' + e.target.value + '.');
+      route();
+    });
     const paint = () => {
       $$('[data-preset]').forEach((b) => b.classList.toggle('on', Number(b.dataset.preset) === st.preset.id));
       $('#tName').textContent = (st.name ? '☑' : '☐') + ' Part name';

@@ -57,9 +57,35 @@ def pick_printer(saved: str = "") -> str | None:
     return None
 
 
-# Description: Sends label images to a Windows printer. It tells the driver the label size
-#     (so it doesn't scale the label to a sheet of paper), then prints each image as one
-#     label at its true physical size.
+# Description: Works out where a label goes on the page the printer driver gives us. Brady
+#     drivers use the size of the cartridge that is loaded, which can be turned sideways or be
+#     a different size than the label chosen on screen. So: if the label is wide and the page
+#     is tall (or the other way round), the label is turned a quarter turn; then it is centered
+#     on the page, and shrunk only if it wouldn't fit.
+#     For example, a 2 x 1 in label on a page the driver reports as 1 x 2 in is turned and
+#     fills the page; on a 1.5 x 1 in page it is shrunk to 1.5 x 0.75 in and centered.
+# Parameters:
+#     1: label_px - [tuple of (int, int)] Label width and height in printer dots, at true size.
+#     2: page_px - [tuple of (int, int)] Whole page (the loaded label) width and height in dots.
+#     3: offset_px - [tuple of (int, int)] Where the printable area starts on the page, in dots.
+# Returns: [tuple of (bool, tuple)] (turn, (left, top, right, bottom)): whether to turn the
+#     image a quarter turn, and where to draw it, measured from the printable area's corner.
+def place_on_page(label_px, page_px, offset_px):
+    lw, lh = label_px
+    pw, ph = page_px
+    turn = (lw > lh) != (pw > ph) and lw != lh and pw != ph
+    if turn:
+        lw, lh = lh, lw
+    scale = min(1.0, pw / lw, ph / lh)
+    w, h = round(lw * scale), round(lh * scale)
+    left = (pw - w) // 2 - offset_px[0]
+    top = (ph - h) // 2 - offset_px[1]
+    return turn, (left, top, left + w, top + h)
+
+
+# Description: Sends label images to a Windows printer. It asks the driver for the label size,
+#     then prints each image as one label, turned and centered to suit the loaded cartridge
+#     (see place_on_page).
 #     For example, services._run_job() calls this to print a queued job on the Brady.
 # Parameters:
 #     1: printer - [str] The printer name as Windows lists it.
@@ -67,10 +93,11 @@ def pick_printer(saved: str = "") -> str | None:
 #     3: width_in - [float] Label width in inches.
 #     4: height_in - [float] Label height in inches.
 #     5: title - [str] Job name shown in the Windows print queue.
-# Returns: Nothing.
+# Returns: [tuple of (float, float)] The page size the driver used, in inches (width, height),
+#     so the app can warn when the loaded labels aren't the size chosen on screen.
 # Raises: PrinterUnavailable with a readable reason (not on Windows, printer not connected,
 #     or an error reported by the driver such as out of tape).
-def print_labels(printer: str, images: list[Image.Image], width_in: float, height_in: float, title: str = "STJ Parts labels") -> None:
+def print_labels(printer: str, images: list[Image.Image], width_in: float, height_in: float, title: str = "STJ Parts labels") -> tuple[float, float]:
     if not available():
         raise PrinterUnavailable("Printing only works on the Windows shop PC.")
     import win32con
@@ -82,27 +109,22 @@ def print_labels(printer: str, images: list[Image.Image], width_in: float, heigh
     if printer not in list_printers():
         raise PrinterUnavailable(f"Printer \"{printer}\" isn't connected.")
     try:
-        hprinter = win32print.OpenPrinter(printer)
-        try:
-            # Tell the driver the label size so it doesn't scale to a sheet of paper.
-            devmode = win32print.GetPrinter(hprinter, 2)["pDevMode"]
-            devmode.Fields |= win32con.DM_PAPERWIDTH | win32con.DM_PAPERLENGTH
-            devmode.PaperWidth = round(width_in * 254)   # tenths of a millimetre
-            devmode.PaperLength = round(height_in * 254)
-            devmode.Orientation = 1
-        finally:
-            win32print.ClosePrinter(hprinter)
-
-        hdc = win32gui.CreateDC("WINSPOOL", printer, devmode)
+        # Use the driver's own settings: Brady drivers take the label size from the cartridge.
+        hdc = win32gui.CreateDC("WINSPOOL", printer, None)
         dc = win32ui.CreateDCFromHandle(hdc)
         dpi_x = dc.GetDeviceCaps(win32con.LOGPIXELSX)
         dpi_y = dc.GetDeviceCaps(win32con.LOGPIXELSY)
+        page = (dc.GetDeviceCaps(win32con.PHYSICALWIDTH), dc.GetDeviceCaps(win32con.PHYSICALHEIGHT))
+        offset = (dc.GetDeviceCaps(win32con.PHYSICALOFFSETX), dc.GetDeviceCaps(win32con.PHYSICALOFFSETY))
+        turn, box = place_on_page((round(width_in * dpi_x), round(height_in * dpi_y)), page, offset)
         dc.StartDoc(title)
         try:
             for img in images:
                 dc.StartPage()
-                w, h = round(width_in * dpi_x), round(height_in * dpi_y)
-                ImageWin.Dib(img.convert("RGB")).draw(dc.GetHandleOutput(), (0, 0, w, h))
+                img = img.convert("RGB")
+                if turn:
+                    img = img.transpose(Image.Transpose.ROTATE_90)
+                ImageWin.Dib(img).draw(dc.GetHandleOutput(), box)
                 dc.EndPage()
             dc.EndDoc()
         except Exception:
@@ -110,6 +132,7 @@ def print_labels(printer: str, images: list[Image.Image], width_in: float, heigh
             raise
         finally:
             dc.DeleteDC()
+        return (round(page[0] / dpi_x, 2), round(page[1] / dpi_y, 2))
     except PrinterUnavailable:
         raise
     except Exception as exc:  # driver errors: out of tape, offline, wrong cartridge...

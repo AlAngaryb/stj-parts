@@ -692,7 +692,8 @@
     $('#go').addEventListener('click', async () => {
       try {
         const r = await api(`/parts/${p.id}/print`, { body: { preset_id: st.preset.id, copies: st.copies, show_name: st.name, show_location: st.loc, who: store.get('who') } });
-        if (r.printed) { toast(`Printed ${st.copies} label${st.copies === 1 ? '' : 's'}.`); }
+        if (r.printed && r.warning) { toast(r.warning, true); }
+        else if (r.printed) { toast(`Printed ${st.copies} label${st.copies === 1 ? '' : 's'}.`); }
         else { toast(`Saved to print later: ${r.error}`, true); }
         go('#/part/' + p.id);
       } catch (e) { toast(e.message, true); }

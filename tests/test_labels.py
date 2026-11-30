@@ -93,3 +93,26 @@ def test_label_endpoints(client):
     job = client.get("/api/print-jobs").json()[0]["id"]
     assert client.post(f"/api/print-jobs/{job}/cancel").status_code == 200
     assert client.get("/api/print-jobs").json() == []
+
+
+def test_label_is_turned_and_fitted_to_the_loaded_cartridge():
+    from stjparts.printing import place_on_page
+
+    # 2 x 1 in label at 300 dpi on a page the driver reports as 1 x 2 in: turn it, fill the page.
+    assert place_on_page((600, 300), (300, 600), (0, 0)) == (True, (0, 0, 300, 600))
+    # Same size and way round: no turn, drawn at the printable corner (minus the offset).
+    assert place_on_page((600, 300), (600, 300), (6, 0)) == (False, (-6, 0, 594, 300))
+    # Loaded labels smaller (1.5 x 1 in): shrunk to fit and centered, never stretched.
+    turn, box = place_on_page((600, 300), (450, 300), (0, 0))
+    assert not turn and box == (0, 37, 450, 262)
+    # Bigger page: true size, centered.
+    assert place_on_page((600, 300), (900, 600), (0, 0)) == (False, (150, 150, 750, 450))
+
+
+def test_size_warning_only_when_the_loaded_labels_differ():
+    from stjparts.services import label_size_warning
+
+    preset = {"name": "Part label", "width_in": 2.0, "height_in": 1.0}
+    assert label_size_warning(preset, (1.0, 2.0)) == ""
+    assert label_size_warning(preset, None) == ""
+    assert "1.5 x 1.25 in labels loaded" in label_size_warning(preset, (1.5, 1.25))

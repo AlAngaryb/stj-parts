@@ -911,8 +911,9 @@ def printer_status(conn) -> dict[str, Any]:
 # Parameters:
 #     1: conn - [sqlite3.Connection] The open database (from db.connect).
 #     2: job - [sqlite3.Row] The print_jobs row to print.
-# Returns: [tuple of (bool, str)] (True, "") if it printed, or (False, reason) if not.
-def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str]:
+# Returns: [tuple of (bool, str, str)] (True, "", warning) if it printed, or (False, reason, "")
+#     if not. The warning says when the loaded labels aren't the size chosen on screen.
+def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str, str]:
     from . import printing
 
     preset = get_preset(conn, job["preset_id"])
@@ -924,12 +925,34 @@ def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str]:
         if not printer:
             raise printing.PrinterUnavailable("No label printer found. Check that the Brady is on and plugged in.")
         part = _part_row(conn, job["part_id"])
-        printing.print_labels(printer, [img] * job["copies"], preset["width_in"], preset["height_in"], f"Label {part['part_no']}")
+        page = printing.print_labels(printer, [img] * job["copies"], preset["width_in"], preset["height_in"], f"Label {part['part_no']}")
     except printing.PrinterUnavailable as exc:
         conn.execute("UPDATE print_jobs SET error = ? WHERE id = ?", (str(exc), job["id"]))
-        return False, str(exc)
+        return False, str(exc), ""
     conn.execute("UPDATE print_jobs SET status = 'printed', error = '' WHERE id = ?", (job["id"],))
-    return True, ""
+    return True, "", label_size_warning(preset, page)
+
+
+# Description: Compares the label size chosen on screen with the label the printer has
+#     loaded (either way round), so the person knows why a label came out shrunk.
+#     For example, choosing "Part label 2 x 1 in" with 1.5 x 1.25 in labels loaded gives
+#     "The printer has 1.5 x 1.25 in labels loaded, but Part label is 2 x 1 in...".
+# Parameters:
+#     1: preset - [dict] The label size chosen (from get_preset).
+#     2: page - [tuple of (float, float) or None] The loaded label size in inches, as reported
+#        by the printer driver.
+# Returns: [str] The warning, or "" if the sizes match within 0.1 in.
+def label_size_warning(preset: dict[str, Any], page) -> str:
+    if not page:
+        return ""
+    want = sorted((preset["width_in"], preset["height_in"]))
+    have = sorted(page)
+    if all(abs(a - b) <= 0.1 for a, b in zip(want, have)):
+        return ""
+    fmt = lambda v: f"{v:g}"
+    return (f"The printer has {fmt(page[0])} x {fmt(page[1])} in labels loaded, but {preset['name']} is "
+            f"{fmt(preset['width_in'])} x {fmt(preset['height_in'])} in, so it was shrunk to fit. "
+            "Load matching labels, or add a label size that matches the cartridge.")
 
 
 # Description: Prints labels for a part right away, or keeps the job in the print queue if
@@ -944,7 +967,7 @@ def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str]:
 #     6: show_location - [bool] Print the location.
 #     7: who - [str] Initials of the person printing (optional).
 # Returns: [dict] "printed" (bool), "queued" (bool), "error" (the reason it didn't print,
-#     or "") and "job_id".
+#     or ""), "warning" (loaded labels are a different size, or "") and "job_id".
 # Raises: ServiceError for a bad number of copies or a label the barcode won't fit on.
 def print_label(conn, part_id: int, preset_id: int, copies: int, show_name: bool, show_location: bool, who: str = "") -> dict[str, Any]:
     copies = _whole(copies, "Copies")
@@ -956,8 +979,8 @@ def print_label(conn, part_id: int, preset_id: int, copies: int, show_name: bool
         (part_id, preset_id, copies, int(show_name), int(show_location), (who or "").upper()),
     )
     job = conn.execute("SELECT * FROM print_jobs WHERE id = ?", (cur.lastrowid,)).fetchone()
-    ok, error = _run_job(conn, job)
-    return {"printed": ok, "queued": not ok, "error": error, "job_id": job["id"]}
+    ok, error, warning = _run_job(conn, job)
+    return {"printed": ok, "queued": not ok, "error": error, "warning": warning, "job_id": job["id"]}
 
 
 # Description: Lists print jobs in one state, oldest first, with the part and label size.
@@ -983,7 +1006,7 @@ def list_print_jobs(conn, status: str = "waiting") -> list[dict[str, Any]]:
 def retry_print_jobs(conn) -> dict[str, Any]:
     printed, last_error = 0, ""
     for job in conn.execute("SELECT * FROM print_jobs WHERE status = 'waiting' ORDER BY id").fetchall():
-        ok, err = _run_job(conn, job)
+        ok, err, _ = _run_job(conn, job)
         if not ok:
             last_error = err
             break

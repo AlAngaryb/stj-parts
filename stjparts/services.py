@@ -911,8 +911,9 @@ def printer_status(conn) -> dict[str, Any]:
 # Parameters:
 #     1: conn - [sqlite3.Connection] The open database (from db.connect).
 #     2: job - [sqlite3.Row] The print_jobs row to print.
-# Returns: [tuple of (bool, str)] (True, "") if it printed, or (False, reason) if not.
-def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str]:
+# Returns: [tuple of (bool, str, str)] (True, "", warning) if it printed, or (False, reason, "")
+#     if not. The warning says when the loaded labels aren't the size chosen on screen.
+def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str, str]:
     from . import printing
 
     preset = get_preset(conn, job["preset_id"])
@@ -924,12 +925,39 @@ def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str]:
         if not printer:
             raise printing.PrinterUnavailable("No label printer found. Check that the Brady is on and plugged in.")
         part = _part_row(conn, job["part_id"])
-        printing.print_labels(printer, [img] * job["copies"], preset["width_in"], preset["height_in"], f"Label {part['part_no']}")
+        result = printing.print_labels(printer, [img] * job["copies"], preset["width_in"], preset["height_in"], f"Label {part['part_no']}")
     except printing.PrinterUnavailable as exc:
         conn.execute("UPDATE print_jobs SET error = ? WHERE id = ?", (str(exc), job["id"]))
-        return False, str(exc)
+        return False, str(exc), ""
     conn.execute("UPDATE print_jobs SET status = 'printed', error = '' WHERE id = ?", (job["id"],))
-    return True, ""
+    return True, "", label_size_warning(preset, result)
+
+
+# Description: Tells the person when a label had to be shrunk because the loaded labels or
+#     tape are smaller than the label size chosen on screen. Turning a label to fit is fine
+#     and gives no warning.
+#     For example, "Large bin" (2 x 2 in) on 1 in tape gives "The tape is 1 in wide, but Large
+#     bin is 2 x 2 in, so it printed at 1 x 1 in...".
+# Parameters:
+#     1: preset - [dict] The label size chosen (from get_preset).
+#     2: result - [dict or None] What printing.print_labels() returned ("page", "tape", "loaded").
+# Returns: [str] The warning, or "" if the label printed at its true size.
+def label_size_warning(preset: dict[str, Any], result) -> str:
+    if not result:
+        return ""
+    fmt = lambda v: f"{v:g}"
+    want = sorted((preset["width_in"], preset["height_in"]))
+    room = sorted(result["page"])
+    if want[0] <= room[0] + 0.05 and want[1] <= room[1] + 0.05:
+        return ""
+    scale = min(room[0] / want[0], room[1] / want[1])
+    got = f"{fmt(round(preset['width_in'] * scale, 2))} x {fmt(round(preset['height_in'] * scale, 2))} in"
+    size = f"{preset['name']} is {fmt(preset['width_in'])} x {fmt(preset['height_in'])} in"
+    if result.get("tape"):
+        return (f"The tape is {fmt(min(result['loaded']))} in wide, but {size}, so it printed at {got}. "
+                "Pick a label size with one side no wider than the tape.")
+    return (f"The printer has {fmt(result['page'][0])} x {fmt(result['page'][1])} in labels loaded, but {size}, "
+            f"so it printed at {got}. Load matching labels, or add a label size that matches them.")
 
 
 # Description: Prints labels for a part right away, or keeps the job in the print queue if
@@ -944,7 +972,7 @@ def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str]:
 #     6: show_location - [bool] Print the location.
 #     7: who - [str] Initials of the person printing (optional).
 # Returns: [dict] "printed" (bool), "queued" (bool), "error" (the reason it didn't print,
-#     or "") and "job_id".
+#     or ""), "warning" (loaded labels are a different size, or "") and "job_id".
 # Raises: ServiceError for a bad number of copies or a label the barcode won't fit on.
 def print_label(conn, part_id: int, preset_id: int, copies: int, show_name: bool, show_location: bool, who: str = "") -> dict[str, Any]:
     copies = _whole(copies, "Copies")
@@ -956,8 +984,8 @@ def print_label(conn, part_id: int, preset_id: int, copies: int, show_name: bool
         (part_id, preset_id, copies, int(show_name), int(show_location), (who or "").upper()),
     )
     job = conn.execute("SELECT * FROM print_jobs WHERE id = ?", (cur.lastrowid,)).fetchone()
-    ok, error = _run_job(conn, job)
-    return {"printed": ok, "queued": not ok, "error": error, "job_id": job["id"]}
+    ok, error, warning = _run_job(conn, job)
+    return {"printed": ok, "queued": not ok, "error": error, "warning": warning, "job_id": job["id"]}
 
 
 # Description: Lists print jobs in one state, oldest first, with the part and label size.
@@ -983,7 +1011,7 @@ def list_print_jobs(conn, status: str = "waiting") -> list[dict[str, Any]]:
 def retry_print_jobs(conn) -> dict[str, Any]:
     printed, last_error = 0, ""
     for job in conn.execute("SELECT * FROM print_jobs WHERE status = 'waiting' ORDER BY id").fetchall():
-        ok, err = _run_job(conn, job)
+        ok, err, _ = _run_job(conn, job)
         if not ok:
             last_error = err
             break
@@ -1009,3 +1037,166 @@ def cancel_print_job(conn, job_id: int) -> None:
 # Returns: Nothing.
 def set_label_printer(conn, name: str) -> None:
     set_setting(conn, "label_printer", name.strip())
+
+
+# ======================================================================================
+# EXCEL IMPORT AND EXPORT
+# excel.py reads and writes the spreadsheet; these functions decide what each row means
+# (add, update, skip or fix) and save it. Import always shows a preview first.
+# ======================================================================================
+
+# Part fields an import row can set, besides quantity, vendor and barcodes.
+IMPORT_FIELDS = tuple(f for f in PART_FIELDS if f != "vendor_id")
+
+
+# Description: Works out what importing each spreadsheet row would do, without saving
+#     anything. A row is "add" (new part), "update" (its STJ part no. already exists and some
+#     details differ), "same" (exists, nothing differs), "skip" (looks like a part already in
+#     the app, or repeats an earlier row: same brand and manufacturer part number, or the same
+#     name when there is no part number) or "fix" (a problem to correct in the sheet).
+#     Quantities are never changed on existing parts; a different count is pointed out.
+#     For example, the Import screen shows this as the preview before "Import".
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: rows - [list of dict] Rows from excel.read_parts()["rows"].
+# Returns: [dict] "rows" (each with row, action, name, part_no, detail and, for add/update,
+#     "data" ready to save), "counts" per action, and "new_vendors" (names to be created).
+def plan_import(conn, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    vendors = {r["name"].lower(): r["id"] for r in conn.execute("SELECT id, name FROM vendors")}
+    known = {}
+    for r in conn.execute(
+        "SELECT part_no, brand, mfr_part_no FROM parts WHERE merged_into IS NULL AND mfr_part_no <> ''"
+    ):
+        known[(r["brand"].lower(), r["mfr_part_no"].lower())] = r["part_no"]
+    # Parts with no manufacturer part number (e.g. motors still marked FILL IN) match by name.
+    for r in conn.execute("SELECT part_no, name FROM parts WHERE merged_into IS NULL AND mfr_part_no = ''"):
+        known[("name", r["name"].lower())] = r["part_no"]
+    seen_in_sheet: dict[tuple[str, str], int] = {}
+    need_description = get_setting(conn, "description_required") == "1"
+    new_vendors: dict[str, str] = {}
+    out = []
+    for row in rows:
+        item = {"row": row["row"], "name": row.get("name", ""), "part_no": row.get("part_no", ""), "detail": ""}
+        out.append(item)
+        try:
+            fields = _clean_part_data({k: row[k] for k in IMPORT_FIELDS if k in row})
+            qty = _whole(row.get("qty") or 0, "On hand")
+        except ServiceError as e:
+            item.update(action="fix", detail=str(e))
+            continue
+        if not fields.get("name"):
+            item.update(action="fix", detail="No part name.")
+            continue
+        if need_description and not fields.get("description") and not row.get("part_no"):
+            item.update(action="fix", detail="A description is required (supervisor setting).")
+            continue
+        vendor = row.get("vendor", "")
+        if vendor and vendor.lower() not in vendors:
+            new_vendors.setdefault(vendor.lower(), vendor)
+
+        existing = lookup_code(conn, row["part_no"]) if row.get("part_no") else None
+        if existing:
+            item["part_no"] = existing["part_no"]
+            if vendor:
+                fields["vendor_id"] = vendors.get(vendor.lower())
+            changes = {k: v for k, v in fields.items() if k in row or k == "vendor_id"}
+            changes = {k: v for k, v in changes.items() if (existing.get(k) or None) != (v or None)}
+            if vendor and vendor.lower() not in vendors:
+                changes["vendor_id"] = None  # filled in with the new vendor's ID at import time
+            notes = []
+            if row.get("qty") not in (None, "") and qty != existing["qty"]:
+                notes.append(f"On hand is {existing['qty']} in the app and {qty} in the sheet; import doesn't change counts (use Adjust count).")
+            if changes:
+                labels = ", ".join(k.replace("_qty", "").replace("_id", "").replace("_", " ") for k in changes)
+                item.update(action="update", detail=" ".join([f"Changes {labels}.", *notes]),
+                            data={"id": existing["id"], "fields": changes, "vendor": vendor})
+            else:
+                item.update(action="same", detail=" ".join(["Already up to date.", *notes]))
+            continue
+
+        taken = next((c for c in row.get("barcodes", []) if lookup_code(conn, c)), None)
+        if row.get("part_no"):
+            pn_key = ("part_no", normalize_code(row["part_no"]).lower())
+            if pn_key in seen_in_sheet:
+                item.update(action="skip", detail=f"Same STJ part no. as row {seen_in_sheet[pn_key]}.")
+                continue
+            seen_in_sheet[pn_key] = row["row"]
+        key = (fields.get("brand", "").lower(), fields.get("mfr_part_no", "").lower())
+        if not key[1]:
+            key = ("name", fields["name"].lower())
+        if taken:
+            item.update(action="skip", detail=f"Barcode {taken} already belongs to {lookup_code(conn, taken)['part_no']}.")
+        elif key in known:
+            same = "name" if key[0] == "name" else "brand and part number"
+            item.update(action="skip", detail=f"Looks like {known[key]} (same {same}).")
+        elif key in seen_in_sheet:
+            same = "name" if key[0] == "name" else "brand and part number"
+            item.update(action="skip", detail=f"Same {same} as row {seen_in_sheet[key]}.")
+        else:
+            seen_in_sheet[key] = row["row"]
+            item.update(action="add", data={"fields": fields, "qty": qty, "part_no": row.get("part_no", ""),
+                                            "vendor": vendor, "barcodes": row.get("barcodes", [])})
+    counts = {a: sum(1 for i in out if i["action"] == a) for a in ("add", "update", "same", "skip", "fix")}
+    return {"rows": out, "counts": counts, "new_vendors": sorted(new_vendors.values(), key=str.lower)}
+
+
+# Description: Imports spreadsheet rows: creates any new vendors, adds the "add" rows and
+#     applies the "update" rows from plan_import(). Rows marked skip, same or fix are left
+#     out. Everything happens together: if one part fails, nothing is saved.
+#     For example, the Import button on the Import screen calls this through POST /api/import.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: rows - [list of dict] Rows from excel.read_parts()["rows"].
+#     3: who - [str] Initials of the person importing (shown as "Added" by them in the log).
+# Returns: [dict] "added", "updated" and "vendors_added" counts, and "left_out" (rows not imported).
+# Raises: ServiceError if the initials are missing, or a row fails (with its row number).
+def run_import(conn, rows: list[dict[str, Any]], who: str) -> dict[str, Any]:
+    who = (who or "").strip().upper()
+    if not who:
+        raise ServiceError("Enter your initials.")
+    plan = plan_import(conn, rows)
+    added = updated = 0
+    with transaction(conn):
+        vendor_ids = {r["name"].lower(): r["id"] for r in conn.execute("SELECT id, name FROM vendors")}
+        for name in plan["new_vendors"]:
+            vendor_ids[name.lower()] = create_vendor(conn, {"name": name})["id"]
+        for item in plan["rows"]:
+            data = item.get("data")
+            if not data:
+                continue
+            fields = dict(data["fields"])
+            if data["vendor"]:
+                fields["vendor_id"] = vendor_ids[data["vendor"].lower()]
+            try:
+                if item["action"] == "add":
+                    create_part(conn, {**fields, "qty": data["qty"], "part_no": data["part_no"]}, who, data["barcodes"])
+                    added += 1
+                else:
+                    update_part(conn, data["id"], fields, who)
+                    updated += 1
+            except ServiceError as e:
+                raise ServiceError(f"Row {item['row']}: {e} Nothing was imported.") from None
+    return {"added": added, "updated": updated, "vendors_added": len(plan["new_vendors"]),
+            "left_out": plan["counts"]["skip"] + plan["counts"]["fix"]}
+
+
+# Description: Gathers every part (merged ones left out) for the Excel export, with the
+#     vendor's name, the stock color and the barcodes other than the STJ number.
+#     For example, the "Download Excel" button calls this through GET /api/export.xlsx.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+# Returns: [list of dict] Parts sorted by name, with "vendor", "status" and "barcodes" (list).
+def export_parts(conn) -> list[dict[str, Any]]:
+    codes: dict[int, list[str]] = {}
+    for r in conn.execute("SELECT part_id, code FROM barcodes WHERE kind <> 'internal' ORDER BY code"):
+        codes.setdefault(r["part_id"], []).append(r["code"])
+    parts = []
+    for r in conn.execute(
+        "SELECT p.*, COALESCE(v.name, '') AS vendor FROM parts p LEFT JOIN vendors v ON v.id = p.vendor_id"
+        " WHERE p.merged_into IS NULL ORDER BY p.name COLLATE NOCASE"
+    ):
+        p = dict(r)
+        p["status"] = stock_status(p["qty"], p["min_qty"])
+        p["barcodes"] = codes.get(p["id"], [])
+        parts.append(p)
+    return parts

@@ -925,34 +925,39 @@ def _run_job(conn, job: sqlite3.Row) -> tuple[bool, str, str]:
         if not printer:
             raise printing.PrinterUnavailable("No label printer found. Check that the Brady is on and plugged in.")
         part = _part_row(conn, job["part_id"])
-        page = printing.print_labels(printer, [img] * job["copies"], preset["width_in"], preset["height_in"], f"Label {part['part_no']}")
+        result = printing.print_labels(printer, [img] * job["copies"], preset["width_in"], preset["height_in"], f"Label {part['part_no']}")
     except printing.PrinterUnavailable as exc:
         conn.execute("UPDATE print_jobs SET error = ? WHERE id = ?", (str(exc), job["id"]))
         return False, str(exc), ""
     conn.execute("UPDATE print_jobs SET status = 'printed', error = '' WHERE id = ?", (job["id"],))
-    return True, "", label_size_warning(preset, page)
+    return True, "", label_size_warning(preset, result)
 
 
-# Description: Compares the label size chosen on screen with the label the printer has
-#     loaded (either way round), so the person knows why a label came out shrunk.
-#     For example, choosing "Part label 2 x 1 in" with 1.5 x 1.25 in labels loaded gives
-#     "The printer has 1.5 x 1.25 in labels loaded, but Part label is 2 x 1 in...".
+# Description: Tells the person when a label had to be shrunk because the loaded labels or
+#     tape are smaller than the label size chosen on screen. Turning a label to fit is fine
+#     and gives no warning.
+#     For example, "Large bin" (2 x 2 in) on 1 in tape gives "The tape is 1 in wide, but Large
+#     bin is 2 x 2 in, so it printed at 1 x 1 in...".
 # Parameters:
 #     1: preset - [dict] The label size chosen (from get_preset).
-#     2: page - [tuple of (float, float) or None] The loaded label size in inches, as reported
-#        by the printer driver.
-# Returns: [str] The warning, or "" if the sizes match within 0.1 in.
-def label_size_warning(preset: dict[str, Any], page) -> str:
-    if not page:
-        return ""
-    want = sorted((preset["width_in"], preset["height_in"]))
-    have = sorted(page)
-    if all(abs(a - b) <= 0.1 for a, b in zip(want, have)):
+#     2: result - [dict or None] What printing.print_labels() returned ("page", "tape", "loaded").
+# Returns: [str] The warning, or "" if the label printed at its true size.
+def label_size_warning(preset: dict[str, Any], result) -> str:
+    if not result:
         return ""
     fmt = lambda v: f"{v:g}"
-    return (f"The printer has {fmt(page[0])} x {fmt(page[1])} in labels loaded, but {preset['name']} is "
-            f"{fmt(preset['width_in'])} x {fmt(preset['height_in'])} in, so it was shrunk to fit. "
-            "Load matching labels, or add a label size that matches the cartridge.")
+    want = sorted((preset["width_in"], preset["height_in"]))
+    room = sorted(result["page"])
+    if want[0] <= room[0] + 0.05 and want[1] <= room[1] + 0.05:
+        return ""
+    scale = min(room[0] / want[0], room[1] / want[1])
+    got = f"{fmt(round(preset['width_in'] * scale, 2))} x {fmt(round(preset['height_in'] * scale, 2))} in"
+    size = f"{preset['name']} is {fmt(preset['width_in'])} x {fmt(preset['height_in'])} in"
+    if result.get("tape"):
+        return (f"The tape is {fmt(min(result['loaded']))} in wide, but {size}, so it printed at {got}. "
+                "Pick a label size with one side no wider than the tape.")
+    return (f"The printer has {fmt(result['page'][0])} x {fmt(result['page'][1])} in labels loaded, but {size}, "
+            f"so it printed at {got}. Load matching labels, or add a label size that matches them.")
 
 
 # Description: Prints labels for a part right away, or keeps the job in the print queue if

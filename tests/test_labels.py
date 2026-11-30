@@ -109,10 +109,23 @@ def test_label_is_turned_and_fitted_to_the_loaded_cartridge():
     assert place_on_page((600, 300), (900, 600), (0, 0)) == (False, (150, 150, 750, 450))
 
 
-def test_size_warning_only_when_the_loaded_labels_differ():
+def test_continuous_tape_gets_one_label_length():
+    from stjparts.printing import page_for_label
+
+    assert page_for_label((2, 1), (1, 40)) == (1, 2)       # 2 x 1 label on 1 in tape: 2 in long
+    assert page_for_label((2, 2), (1, 40)) == (1, 1)       # too wide: shrunk to 1 x 1
+    assert page_for_label((1.5, 0.75), (1, 40)) == (1, 1.5)
+    assert page_for_label((2, 1), (40, 1)) == (2, 1)       # driver reports it the other way round
+    assert page_for_label((2, 1), (1.5, 1)) is None        # die-cut label: keep the driver's size
+
+
+def test_size_warning_only_when_the_label_was_shrunk():
     from stjparts.services import label_size_warning
 
-    preset = {"name": "Part label", "width_in": 2.0, "height_in": 1.0}
-    assert label_size_warning(preset, (1.0, 2.0)) == ""
-    assert label_size_warning(preset, None) == ""
-    assert "1.5 x 1.25 in labels loaded" in label_size_warning(preset, (1.5, 1.25))
+    part = {"name": "Part label", "width_in": 2.0, "height_in": 1.0}
+    big = {"name": "Large bin", "width_in": 2.0, "height_in": 2.0}
+    assert label_size_warning(part, None) == ""
+    assert label_size_warning(part, {"page": (1, 2), "tape": True, "loaded": (1, 40)}) == ""
+    msg = label_size_warning(big, {"page": (1, 1), "tape": True, "loaded": (1, 40)})
+    assert msg.startswith("The tape is 1 in wide, but Large bin is 2 x 2 in, so it printed at 1 x 1 in.")
+    assert "1.5 x 1.25 in labels loaded" in label_size_warning(part, {"page": (1.5, 1.25), "tape": False, "loaded": (1.5, 1.25)})

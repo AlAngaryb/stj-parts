@@ -124,6 +124,19 @@ class PrinterIn(BaseModel):
     name: str
 
 
+# Data the screen sends: What goes on a sheet of labels: layout (e.g. "avery5160"), part_ids with
+# copies of each, blank_count new numbers, name/location on or off, and start_at (labels already
+# used on the first sheet).
+class SheetIn(BaseModel):
+    layout: str = "avery5160"
+    part_ids: list[int] = Field(default_factory=list)
+    copies: int = 1
+    blank_count: int = 0
+    show_name: bool = True
+    show_location: bool = True
+    start_at: int = 0
+
+
 # Data the screen sends: A person for the check-out list: initials (1-4 letters), name and role.
 class PersonIn(BaseModel):
     initials: str
@@ -477,6 +490,28 @@ def create_app(db_file: Path | str | None = None) -> FastAPI:
         part_no = services.get_part(c, part_id)["part_no"]
         return Response(pdf, media_type="application/pdf",
                         headers={"Content-Disposition": f'attachment; filename="label-{part_no}.pdf"'})
+
+    # Description: GET /api/sheets. The label sheet layouts the Barcode sheets screen offers.
+    # Parameters: None.
+    # Returns: [list of dict] Each layout's "id", "name", label size and labels per sheet.
+    @app.get("/api/sheets")
+    def sheet_layouts():
+        return [{"id": k, "name": v["name"], "width_in": v["w"], "height_in": v["h"], "per_sheet": v["cols"] * v["rows"]}
+                for k, v in labels.SHEETS.items()]
+
+    # Description: POST /api/sheets.pdf. A letter-size PDF of labels to print on an office
+    #     printer. Blank labels reserve new STJ numbers, so this is a POST, not a GET.
+    # Parameters:
+    #     1: body - [SheetIn] Layout, parts, copies, blank labels and options.
+    #     2: c - [sqlite3.Connection] The database, supplied automatically by get_conn.
+    # Returns: [Response] The PDF, with the label count in the X-Label-Count header.
+    @app.post("/api/sheets.pdf")
+    def sheet_pdf(body: SheetIn, c=Depends(get_conn)):
+        pdf, count = services.label_sheet(c, body.layout, body.part_ids, body.copies, body.blank_count,
+                                          body.show_name, body.show_location, body.start_at)
+        return Response(pdf, media_type="application/pdf", headers={
+            "Content-Disposition": f'attachment; filename="STJ labels {date.today().isoformat()}.pdf"',
+            "X-Label-Count": str(count)})
 
     # Description: POST /api/parts/ID/print. Prints labels now, or queues them if the printer
     #     isn't available.

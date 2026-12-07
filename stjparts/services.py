@@ -98,6 +98,8 @@ def normalize_code(code: str) -> str:
 
 # Description: Works out the next free STJ part number by finding the highest one in use.
 #     For example, if STJ-000010 is the highest, it returns "STJ-000011".
+#     Numbers already printed on blank labels (see reserve_part_nos) are skipped, so a
+#     pre-printed label never ends up meaning two different parts.
 #     Used by create_part() when the person leaves Part number blank.
 # Parameters:
 #     1: conn - [sqlite3.Connection] The open database (from db.connect).
@@ -113,7 +115,29 @@ def next_part_no(conn: sqlite3.Connection) -> str:
         tail = r["part_no"][len(prefix):]
         if tail.isdigit():
             highest = max(highest, int(tail))
+    highest = max(highest, int(get_setting(conn, "part_no_reserved_through") or 0))
     return f"{prefix}{highest + 1:0{digits}d}"
+
+
+# Description: Sets aside the next few STJ numbers for blank labels printed ahead of time.
+#     Scanning one later opens "Unregistered barcode", where the part is created with that
+#     number. Reserved numbers are never handed out again by next_part_no().
+#     For example, printing a sheet of 30 blank labels reserves STJ-000290 to STJ-000319.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: count - [int] How many numbers, 1 to 1000.
+# Returns: [list of str] The reserved numbers, in order.
+# Raises: ServiceError if count is out of range.
+def reserve_part_nos(conn: sqlite3.Connection, count: int) -> list[str]:
+    count = _whole(count, "Number of blank labels")
+    if not 1 <= count <= 1000:
+        raise ServiceError("Blank labels must be between 1 and 1000.")
+    prefix = get_setting(conn, "part_no_prefix")
+    digits = int(get_setting(conn, "part_no_digits"))
+    with transaction(conn):
+        first = int(next_part_no(conn)[len(prefix):])
+        set_setting(conn, "part_no_reserved_through", str(first + count - 1))
+    return [f"{prefix}{n:0{digits}d}" for n in range(first, first + count)]
 
 
 # Description: Decides the stock color for a quantity: red (out), amber (low) or green (ok).
@@ -883,6 +907,47 @@ def label_image(conn, part_id: int, preset_id: int, show_name: bool | None = Non
                              int(get_setting(conn, "label_dpi")))
     except labels.LabelTooSmall as exc:
         raise ServiceError(str(exc)) from None
+
+
+# Description: Makes a letter-size PDF of labels for an office printer (Avery sheets or plain
+#     paper): any chosen parts, with copies of each, followed by blank labels with newly
+#     reserved STJ numbers.
+#     For example, the Barcode sheets screen calls this through POST /api/sheets.pdf.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: layout - [str] A key of labels.SHEETS, e.g. "avery5160".
+#     3: part_ids - [list of int] Parts to print, in order.
+#     4: copies - [int] Labels per part, 1 to 50.
+#     5: blank_count - [int] Blank new numbers to add after the parts (0 for none).
+#     6: show_name - [bool] Print part names.
+#     7: show_location - [bool] Print locations.
+#     8: start_at - [int] Positions already used on the first sheet.
+# Returns: [tuple of (bytes, int)] The PDF and the number of labels on it.
+# Raises: ServiceError for a bad layout, count, or nothing chosen; NotFound for a missing part.
+def label_sheet(conn, layout: str, part_ids: list[int], copies: int = 1, blank_count: int = 0,
+                show_name: bool = True, show_location: bool = True, start_at: int = 0) -> tuple[bytes, int]:
+    from . import labels
+
+    if layout not in labels.SHEETS:
+        raise ServiceError("Choose a sheet layout.")
+    copies = _whole(copies, "Copies")
+    if not 1 <= copies <= 50:
+        raise ServiceError("Copies must be between 1 and 50.")
+    start_at = _whole(start_at, "Labels already used")
+    contents = []
+    for pid in part_ids:
+        part = _part_row(conn, pid)
+        location = ", ".join(x for x in (part["room"], part["location_text"]) if x)
+        contents += [labels.LabelContent(part["part_no"], part["name"], location)] * copies
+    if blank_count:
+        contents += [labels.LabelContent(code) for code in reserve_part_nos(conn, blank_count)]
+    if not contents:
+        raise ServiceError("Add some parts or blank labels first.")
+    try:
+        pdf = labels.sheet_pdf(contents, layout, show_name, show_location, start_at, int(get_setting(conn, "label_dpi")))
+    except labels.LabelTooSmall as exc:
+        raise ServiceError(str(exc)) from None
+    return pdf, len(contents)
 
 
 # Description: Reports whether printing is possible on this PC, which printers Windows

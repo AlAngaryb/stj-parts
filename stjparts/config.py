@@ -37,4 +37,5 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "low_stock_default_min": "1",
     "label_printer": "",  # blank = pick the Brady automatically
     "label_dpi": "300",  # BMP71 prints at 300 dpi
+    "part_no_reserved_through": "0",  # highest STJ number printed on blank labels
 }

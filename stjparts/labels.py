@@ -176,3 +176,70 @@ def to_pdf(images: list[Image.Image], dpi: int = 300) -> bytes:
     first, rest = images[0].convert("L"), [i.convert("L") for i in images[1:]]
     first.save(out, "PDF", resolution=dpi, save_all=True, append_images=rest)
     return out.getvalue()
+
+
+# ======================================================================================
+# LABEL SHEETS
+# Letter-size pages of labels for an ordinary office printer: Avery sticker sheets, or
+# plain paper with cut lines. Used while the shop has no barcode label printer.
+# ======================================================================================
+
+# Sheet layouts: label size, how many across and down, and where the first label starts.
+# Measurements are in inches, from Avery's templates. "pitch" is the distance from one
+# label's left (or top) edge to the next one's.
+SHEETS = {
+    "avery5160": {"name": "Avery 5160 / 8160 (30 per sheet)", "w": 2.625, "h": 1.0, "cols": 3, "rows": 10,
+                  "left": 0.1875, "top": 0.5, "pitch_x": 2.75, "pitch_y": 1.0, "cut_lines": False},
+    "avery5163": {"name": "Avery 5163 / 8163 (10 per sheet, 4 x 2 in)", "w": 4.0, "h": 2.0, "cols": 2, "rows": 5,
+                  "left": 0.15625, "top": 0.5, "pitch_x": 4.1875, "pitch_y": 2.0, "cut_lines": False},
+    "plain30": {"name": "Plain paper with cut lines (30 per sheet)", "w": 2.625, "h": 1.0, "cols": 3, "rows": 10,
+                "left": 0.1875, "top": 0.5, "pitch_x": 2.75, "pitch_y": 1.0, "cut_lines": True},
+}
+PAGE_W, PAGE_H = 8.5, 11.0
+
+
+# Description: Lays labels out on letter-size pages and returns them as a PDF to print at
+#     "Actual size" on any printer. Each label is drawn slightly inside its sticker so a
+#     printer that feeds a little off doesn't cut off the barcode. Can start part way down a
+#     sheet, so a partly used sticker sheet can go through again.
+#     For example, services.label_sheet() calls sheet_pdf(contents, "avery5160") for 30 parts.
+# Parameters:
+#     1: contents - [list of LabelContent] One entry per label, in order (repeat for copies).
+#     2: layout - [str] A key of SHEETS, e.g. "avery5160".
+#     3: show_name - [bool] Print part names (when the label is tall enough).
+#     4: show_location - [bool] Print locations (when the label is tall enough).
+#     5: start_at - [int] How many positions to skip on the first page (0 = top left).
+#     6: dpi - [int] Resolution to draw at.
+# Returns: [bytes] The PDF file contents.
+# Raises: ValueError for an unknown layout or no labels.
+def sheet_pdf(contents: list[LabelContent], layout: str, show_name: bool = True, show_location: bool = True,
+              start_at: int = 0, dpi: int = 300) -> bytes:
+    if layout not in SHEETS:
+        raise ValueError(f"Unknown sheet layout {layout!r}.")
+    if not contents:
+        raise ValueError("Choose at least one label to print.")
+    s = SHEETS[layout]
+    per_page = s["cols"] * s["rows"]
+    inset_x, inset_y = 0.06, 0.04
+    size = LabelSize(s["w"] - 2 * inset_x, s["h"] - 2 * inset_y, show_name, show_location)
+    slots = [None] * (start_at % per_page) + list(contents)
+    pages = []
+    for first in range(0, len(slots), per_page):
+        page = Image.new("1", (round(PAGE_W * dpi), round(PAGE_H * dpi)), 1)
+        draw = ImageDraw.Draw(page)
+        for n, content in enumerate(slots[first:first + per_page]):
+            col, row = n % s["cols"], n // s["cols"]
+            x = s["left"] + col * s["pitch_x"]
+            y = s["top"] + row * s["pitch_y"]
+            if s["cut_lines"]:
+                box = [round(x * dpi), round(y * dpi), round((x + s["w"]) * dpi) - 1, round((y + s["h"]) * dpi) - 1]
+                for i in range(box[0], box[2], 12):  # dashed outline to cut along
+                    draw.line([(i, box[1]), (min(i + 6, box[2]), box[1])], fill=0)
+                    draw.line([(i, box[3]), (min(i + 6, box[2]), box[3])], fill=0)
+                for i in range(box[1], box[3], 12):
+                    draw.line([(box[0], i), (box[0], min(i + 6, box[3]))], fill=0)
+                    draw.line([(box[2], i), (box[2], min(i + 6, box[3]))], fill=0)
+            if content is not None:
+                page.paste(render(content, size, dpi), (round((x + inset_x) * dpi), round((y + inset_y) * dpi)))
+        pages.append(page)
+    return to_pdf(pages, dpi)

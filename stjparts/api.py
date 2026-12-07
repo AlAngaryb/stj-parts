@@ -124,6 +124,11 @@ class PrinterIn(BaseModel):
     name: str
 
 
+# Data the screen sends: Documents already in the system to link to a part, by their IDs.
+class LinkDocsIn(BaseModel):
+    document_ids: list[int]
+
+
 # Data the screen sends: A person for the check-out list: initials (1-4 letters), name and role.
 class PersonIn(BaseModel):
     initials: str
@@ -336,6 +341,68 @@ def create_app(db_file: Path | str | None = None) -> FastAPI:
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={"Content-Disposition": f'attachment; filename="{name}"'},
         )
+
+    # Description: POST /api/parts/ID/documents. Uploads a file (manual, quote, photo...) and
+    #     attaches it to the part. A file already in the system is linked, not saved twice.
+    # Parameters:
+    #     1: part_id - [int] The part (from the web address).
+    #     2: file - [UploadFile] The file (form field "file").
+    #     3: title, kind, price, valid_until, who - [str] Form fields from the attach window.
+    #     4: c - [sqlite3.Connection] The database, supplied automatically by get_conn.
+    # Returns: [dict] "document" and "existing" (True if it was only linked).
+    @app.post("/api/parts/{part_id}/documents")
+    def upload_document(part_id: int, file: UploadFile = File(...), title: str = Form(""), kind: str = Form("Other"),
+                        price: str = Form(""), valid_until: str = Form(""), who: str = Form(""), c=Depends(get_conn)):
+        data = file.file.read(services.MAX_UPLOAD + 1)
+        return services.add_document(c, part_id, data, file.filename or "", file.content_type or "", title, kind,
+                                     who, price, valid_until)
+
+    # Description: POST /api/parts/ID/documents/link. Links documents already in the system.
+    # Parameters:
+    #     1: part_id - [int] The part (from the web address).
+    #     2: body - [LinkDocsIn] "document_ids".
+    #     3: c - [sqlite3.Connection] The database, supplied automatically by get_conn.
+    # Returns: [list of dict] The part's documents afterwards.
+    @app.post("/api/parts/{part_id}/documents/link")
+    def link_docs(part_id: int, body: LinkDocsIn, c=Depends(get_conn)):
+        services.link_documents(c, part_id, body.document_ids)
+        return services.part_documents(c, part_id)
+
+    # Description: DELETE /api/parts/ID/documents/DOC_ID. Takes a document off a part (the file
+    #     stays in the system for other parts).
+    # Parameters:
+    #     1: part_id - [int] The part.
+    #     2: doc_id - [int] The document.
+    #     3: c - [sqlite3.Connection] The database, supplied automatically by get_conn.
+    # Returns: [list of dict] The part's documents afterwards.
+    @app.delete("/api/parts/{part_id}/documents/{doc_id}")
+    def unlink_doc(part_id: int, doc_id: int, c=Depends(get_conn)):
+        services.unlink_document(c, part_id, doc_id)
+        return services.part_documents(c, part_id)
+
+    # Description: GET /api/documents. Searches documents already in the system, for the attach window.
+    # Parameters:
+    #     1: q - [str] Words to look for (optional).
+    #     2: part_id - [int or None] The part being attached to (same brand first, its own left out).
+    #     3: c - [sqlite3.Connection] The database, supplied automatically by get_conn.
+    # Returns: [list of dict] Matching documents.
+    @app.get("/api/documents")
+    def documents(q: str = "", part_id: Optional[int] = None, c=Depends(get_conn)):
+        return services.list_documents(c, q, part_id)
+
+    # Description: GET /api/documents/ID/file. Opens the file in the browser (PDFs and pictures)
+    #     or downloads it (Word, Excel, drawings), under its original name.
+    # Parameters:
+    #     1: doc_id - [int] The document.
+    #     2: download - [bool] True always downloads instead of opening.
+    #     3: c - [sqlite3.Connection] The database, supplied automatically by get_conn.
+    # Returns: [FileResponse] The file.
+    @app.get("/api/documents/{doc_id}/file")
+    def document_file(doc_id: int, download: bool = False, c=Depends(get_conn)):
+        path, doc = services.document_file(c, doc_id)
+        inline = not download and (doc["mime"].startswith("image/") or doc["mime"] in ("application/pdf", "text/plain"))
+        return FileResponse(path, media_type=doc["mime"], filename=doc["filename"],
+                            content_disposition_type="inline" if inline else "attachment")
 
     # Description: GET /api/barcode/CODE.svg. A barcode picture for the screen.
     # Parameters:

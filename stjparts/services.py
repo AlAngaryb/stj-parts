@@ -321,12 +321,14 @@ def _part_row(conn: sqlite3.Connection, part_id: int) -> sqlite3.Row:
 
 
 # Description: Gathers everything the part page shows: the part's fields, its stock color,
-#     all its barcodes, its vendor's details and its last 20 activity lines.
+#     all its barcodes, its vendor's details, its documents and photos, and its last 20
+#     activity lines.
 #     For example, opening a part page calls this through GET /api/parts/ID.
 # Parameters:
 #     1: conn - [sqlite3.Connection] The open database (from db.connect).
 #     2: part_id - [int] The part's database ID.
-# Returns: [dict] The part's fields plus "status", "barcodes" (list), "vendor" (dict or None)
+# Returns: [dict] The part's fields plus "status", "barcodes" (list), "vendor" (dict or None),
+#     "documents" (list, see part_documents)
 #     and "activity" (list, newest first).
 # Raises: NotFound if there is no part with that ID.
 def get_part(conn: sqlite3.Connection, part_id: int) -> dict[str, Any]:
@@ -343,6 +345,7 @@ def get_part(conn: sqlite3.Connection, part_id: int) -> dict[str, Any]:
     part["activity"] = [dict(r) for r in conn.execute(
         "SELECT * FROM activity WHERE part_id = ? ORDER BY at DESC, id DESC LIMIT 20", (part_id,)
     )]
+    part["documents"] = part_documents(conn, part_id)
     return part
 
 
@@ -457,7 +460,8 @@ def adjust_count(conn, part_id: int, new_qty: int, who: str, note: str = "") -> 
 
 
 # Description: Combines a duplicate part into the one to keep. The duplicate's barcodes move
-#     over (so its old labels keep working), the stock is added together, both parts get an
+#     over (so its old labels keep working), so do its documents and photos, the stock is
+#     added together, both parts get an
 #     activity line, and the duplicate disappears from search.
 #     For example, if "Bearing 6204" and "Bearing, ball, 6204-2RS" were entered separately.
 # Parameters:
@@ -475,6 +479,10 @@ def merge_parts(conn, keep_id: int, remove_id: int, who: str) -> dict[str, Any]:
         if gone["merged_into"] is not None or keep["merged_into"] is not None:
             raise ServiceError("One of these parts was already merged.")
         conn.execute("UPDATE barcodes SET part_id = ? WHERE part_id = ?", (keep_id, remove_id))
+        conn.execute(
+            "INSERT OR IGNORE INTO part_documents(part_id, document_id, added_at)"
+            " SELECT ?, document_id, added_at FROM part_documents WHERE part_id = ?", (keep_id, remove_id))
+        conn.execute("DELETE FROM part_documents WHERE part_id = ?", (remove_id,))
         total = keep["qty"] + gone["qty"]
         conn.execute("UPDATE parts SET qty = ?, updated_at = datetime('now') WHERE id = ?", (total, keep_id))
         conn.execute("UPDATE parts SET qty = 0, merged_into = ?, updated_at = datetime('now') WHERE id = ?", (keep_id, remove_id))
@@ -1200,3 +1208,227 @@ def export_parts(conn) -> list[dict[str, Any]]:
         p["barcodes"] = codes.get(p["id"], [])
         parts.append(p)
     return parts
+
+
+# ======================================================================================
+# DOCUMENTS AND PHOTOS
+# Manuals, quotes, datasheets, drawings and photos attached to parts. Each file is kept
+# once, in a "files" folder next to the database, named by its SHA-256 fingerprint, so
+# attaching the same manual twice (even renamed) links the existing copy.
+# ======================================================================================
+
+DOC_KINDS = ("Photo", "Manual", "Quote", "Datasheet", "Drawing", "Invoice", "Warranty", "Other")
+MAX_UPLOAD = 200 * 1024 * 1024  # 200 MB
+PHOTO_LONG_SIDE = 1600  # photos are shrunk to this many pixels on the long side
+
+
+# Description: The folder where attached files are kept: "files" next to the database file
+#     (on the shop PC, %LOCALAPPDATA%\\STJParts\\files). Tests get their own temporary folder.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+# Returns: [Path] The folder (created if missing).
+def files_dir(conn) -> "Path":
+    from pathlib import Path
+
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    folder = (Path(db_file).parent if db_file else config.data_dir()) / "files"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+# Description: Shrinks a photo to PHOTO_LONG_SIDE pixels on its long side, turns it upright
+#     (phones store sideways pictures with a "rotate me" note), and saves it as JPEG. Keeps a
+#     phone photo around 300 KB instead of 4 MB.
+# Parameters:
+#     1: data - [bytes] The picture file as uploaded.
+# Returns: [bytes or None] The smaller JPEG, or None if it isn't a picture Pillow can read.
+def _shrink_photo(data: bytes) -> bytes | None:
+    import io
+
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    try:
+        img = Image.open(io.BytesIO(data))
+        img = ImageOps.exif_transpose(img)
+    except (UnidentifiedImageError, OSError):
+        return None
+    img.thumbnail((PHOTO_LONG_SIDE, PHOTO_LONG_SIDE))
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85, optimize=True)
+    return out.getvalue()
+
+
+# Description: Saves an uploaded file and links it to a part. If the exact same file is
+#     already in the system (same contents, any name), the existing document is linked
+#     instead of saving a second copy. Pictures marked as Photo are shrunk first.
+#     For example, the "Attach" button on the attach window calls this through
+#     POST /api/parts/ID/documents.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: part_id - [int] The part to attach it to.
+#     3: data - [bytes] The file's contents.
+#     4: filename - [str] The file's name on the person's computer, e.g. "festo_instr(2).pdf".
+#     5: mime - [str] The file type the browser reported, e.g. "application/pdf".
+#     6: title - [str] What to call it (blank uses the file name without its extension).
+#     7: kind - [str] One of DOC_KINDS, e.g. "Manual".
+#     8: who - [str] Initials of the person attaching it.
+#     9: price - [str] For quotes: the price as typed (optional).
+#     10: valid_until - [str] For quotes: the date it expires (optional).
+# Returns: [dict] "document" (same shape as get_document) and "existing" (True if the file
+#     was already in the system and was only linked).
+# Raises: NotFound if the part doesn't exist; ServiceError if the file is empty, too big, or
+#     the kind isn't known.
+def add_document(conn, part_id: int, data: bytes, filename: str, mime: str = "", title: str = "", kind: str = "Other",
+                 who: str = "", price: str = "", valid_until: str = "") -> dict[str, Any]:
+    import hashlib
+    import mimetypes
+    from pathlib import PurePath
+
+    _part_row(conn, part_id)
+    if not data:
+        raise ServiceError("That file is empty.")
+    if len(data) > MAX_UPLOAD:
+        raise ServiceError("Files can be up to 200 MB.")
+    if kind not in DOC_KINDS:
+        raise ServiceError("Choose what kind of document it is.")
+    filename = PurePath((filename or "file").replace("\\", "/")).name
+    mime = mime or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    sha = hashlib.sha256(data).hexdigest()
+
+    existing = conn.execute("SELECT id FROM documents WHERE sha256 = ?", (sha,)).fetchone()
+    if existing:
+        link_documents(conn, part_id, [existing["id"]])
+        return {"document": get_document(conn, existing["id"]), "existing": True}
+
+    if kind == "Photo" or (mime.startswith("image/") and kind == "Other"):
+        small = _shrink_photo(data)
+        if small is not None:
+            data, mime, kind = small, "image/jpeg", "Photo"
+            filename = PurePath(filename).stem + ".jpg"
+    ext = PurePath(filename).suffix.lower()[:10]
+    stored = f"{sha[:2]}/{sha}{ext}"
+    path = files_dir(conn) / stored
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    title = (title or "").strip() or PurePath(filename).stem.replace("_", " ")
+    with transaction(conn):
+        cur = conn.execute(
+            "INSERT INTO documents(title, kind, filename, mime, size, sha256, stored_name, price, valid_until, created_by)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (title, kind, filename, mime, len(data), sha, stored, (price or "").strip(), (valid_until or "").strip(),
+             (who or "").strip().upper()),
+        )
+        link_documents(conn, part_id, [cur.lastrowid])
+    return {"document": get_document(conn, cur.lastrowid), "existing": False}
+
+
+# Description: Links documents that are already in the system to a part ("Already in the
+#     system" tab of the attach window). Linking one that's already there does nothing.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: part_id - [int] The part.
+#     3: document_ids - [list of int] The documents to link.
+# Returns: Nothing.
+# Raises: NotFound if the part or a document doesn't exist.
+def link_documents(conn, part_id: int, document_ids: list[int]) -> None:
+    _part_row(conn, part_id)
+    with transaction(conn):
+        for doc_id in document_ids:
+            get_document(conn, doc_id)
+            conn.execute("INSERT OR IGNORE INTO part_documents(part_id, document_id) VALUES (?, ?)", (part_id, doc_id))
+
+
+# Description: Removes a document from one part. The file stays in the system, so other
+#     parts keep it and it can be linked again from "Already in the system".
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: part_id - [int] The part.
+#     3: document_id - [int] The document to remove from it.
+# Returns: Nothing.
+def unlink_document(conn, part_id: int, document_id: int) -> None:
+    with transaction(conn):
+        conn.execute("DELETE FROM part_documents WHERE part_id = ? AND document_id = ?", (part_id, document_id))
+
+
+# Description: Reads one document's details and which parts it is on.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: document_id - [int] The document's database ID.
+# Returns: [dict] The document's fields plus "parts" (list of {id, part_no, name}).
+# Raises: NotFound if it doesn't exist.
+def get_document(conn, document_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+    if not row:
+        raise NotFound("That document doesn't exist.")
+    doc = dict(row)
+    doc["parts"] = [dict(r) for r in conn.execute(
+        "SELECT p.id, p.part_no, p.name FROM part_documents pd JOIN parts p ON p.id = pd.part_id"
+        " WHERE pd.document_id = ? AND p.merged_into IS NULL ORDER BY p.name COLLATE NOCASE", (document_id,)
+    )]
+    return doc
+
+
+# Description: The documents and photos on one part, photos first, then by kind and title.
+#     Used by get_part() for the part page.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: part_id - [int] The part.
+# Returns: [list of dict] Each document's fields plus "part_count" (parts it is on).
+def part_documents(conn, part_id: int) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute(
+        "SELECT d.*, (SELECT COUNT(*) FROM part_documents x WHERE x.document_id = d.id) AS part_count"
+        " FROM part_documents pd JOIN documents d ON d.id = pd.document_id WHERE pd.part_id = ?"
+        " ORDER BY d.kind <> 'Photo', d.kind, d.title COLLATE NOCASE", (part_id,)
+    )]
+
+
+# Description: Searches the documents already in the system for the attach window. With no
+#     search words, documents on parts of the same brand come first (the likely matches).
+#     For example, attaching to a Festo valve suggests the other Festo manuals.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: q - [str] Words to look for in the title, file name, or the names and part numbers
+#        of the parts it is on (optional).
+#     3: part_id - [int or None] The part being attached to: its own documents are left out
+#        and same-brand documents are listed first.
+# Returns: [list of dict] Up to 50 documents with "part_count" and "parts_text".
+def list_documents(conn, q: str = "", part_id: int | None = None) -> list[dict[str, Any]]:
+    brand = ""
+    if part_id:
+        brand = _part_row(conn, part_id)["brand"] or ""
+    words = [w for w in (q or "").lower().split() if w]
+    rows = conn.execute(
+        "SELECT d.*, COUNT(p.id) AS part_count,"
+        " GROUP_CONCAT(p.name || ' ' || p.part_no || ' ' || p.mfr_part_no, ' | ') AS parts_text,"
+        " MAX(CASE WHEN ? <> '' AND p.brand = ? THEN 1 ELSE 0 END) AS same_brand,"
+        " MAX(CASE WHEN p.id = ? THEN 1 ELSE 0 END) AS on_this_part"
+        " FROM documents d LEFT JOIN part_documents pd ON pd.document_id = d.id"
+        " LEFT JOIN parts p ON p.id = pd.part_id AND p.merged_into IS NULL"
+        " GROUP BY d.id ORDER BY same_brand DESC, d.title COLLATE NOCASE",
+        (brand, brand, part_id or 0),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        if d.pop("on_this_part"):
+            continue
+        hay = " ".join([d["title"], d["filename"], d["kind"], d["parts_text"] or ""]).lower()
+        if all(w in hay for w in words):
+            out.append(d)
+    return out[:50]
+
+
+# Description: Finds an attached file on disk so it can be opened or downloaded.
+# Parameters:
+#     1: conn - [sqlite3.Connection] The open database (from db.connect).
+#     2: document_id - [int] The document's database ID.
+# Returns: [tuple of (Path, dict)] The file's location and the document's details.
+# Raises: NotFound if the document or its file is missing.
+def document_file(conn, document_id: int):
+    doc = get_document(conn, document_id)
+    path = files_dir(conn) / doc["stored_name"]
+    if not path.is_file():
+        raise NotFound("The file for this document is missing from the files folder.")
+    return path, doc

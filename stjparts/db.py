@@ -127,6 +127,31 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX print_jobs_status ON print_jobs(status);
     """,
+    # 3: documents and photos. Each file is stored once (by its SHA-256 fingerprint) and can be
+    # linked to many parts, so the same manual on six valves is one file.
+    """
+    CREATE TABLE documents (
+        id          INTEGER PRIMARY KEY,
+        title       TEXT NOT NULL,
+        kind        TEXT NOT NULL DEFAULT 'Other',
+        filename    TEXT NOT NULL,
+        mime        TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size        INTEGER NOT NULL,
+        sha256      TEXT NOT NULL UNIQUE,
+        stored_name TEXT NOT NULL,
+        price       TEXT NOT NULL DEFAULT '',
+        valid_until TEXT NOT NULL DEFAULT '',
+        created_at  TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        created_by  TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE part_documents (
+        part_id     INTEGER NOT NULL REFERENCES parts(id),
+        document_id INTEGER NOT NULL REFERENCES documents(id),
+        added_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        PRIMARY KEY (part_id, document_id)
+    );
+    CREATE INDEX part_documents_doc ON part_documents(document_id);
+    """,
 ]
 
 

@@ -22,6 +22,10 @@ label printer. No server or internet needed.
   or the STJ Spare Parts Template/Starter sheet, shows what each row will do (add, update, skip, fix)
   and saves only when you press Import. Existing parts are matched by STJ part no., then brand and
   part number, then name, so importing the same sheet twice doesn't make duplicates.
+- Documents and photos on each part: manuals, quotes (with price and valid-until), datasheets,
+  drawings and photos. Each file is stored once in the `files` folder next to the database; the
+  same file attached again (even renamed) is linked, and "Already in the system" attaches one
+  manual to many parts. Photos are shrunk to 1600 px. Merging parts keeps their documents.
 
 Next up: photos and documents, locations, Excel import/export, supervisor login,
 daily report. The full design is in `docs/spec.md`.

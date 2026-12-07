@@ -94,3 +94,19 @@ dl.details dt { color: var(--muted); } dl.details dd { margin: 0; }
   border-radius: 8px; font-size: 16px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity .2s; max-width: 90vw; }
 #toast.show { opacity: 1; }
 #toast.error { background: var(--red); }
+
+/* Documents and photos */
+[hidden] { display: none !important; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 4px; background: #E9EEF1; font-size: 12px; font-weight: 700; letter-spacing: 0.03em; white-space: nowrap; }
+.photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+.photos figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.photos img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); background: #E9EEF1; }
+.photos figcaption { font-size: 13px; display: flex; justify-content: space-between; gap: 6px; }
+.linkbtn { border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; padding: 0; }
+.btn.danger, .linkbtn.danger { color: var(--red); border-color: var(--red); }
+.drop { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 28px 16px; border: 2px dashed var(--field); border-radius: 10px; background: #F7F9FA; cursor: pointer; text-align: center; }
+.drop.over { border-color: var(--accent); background: #E7F0F9; }
+.docpick { display: flex; align-items: flex-start; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--row); cursor: pointer; }
+.docpick:first-child { border-top: 0; }
+.docpick.on { background: #E7F0F9; }
+.docpick input { width: 22px; height: 22px; min-height: 0; margin-top: 2px; }

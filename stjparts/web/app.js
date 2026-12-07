@@ -279,9 +279,194 @@
           <div class="mono">${esc(p.part_no)}</div>
         </div>
       </section>
+      ${documentsSection(p)}
       <div class="caption">Recent activity</div>
       ${activityTable(p.activity.map((a) => ({ ...a, name: p.name, status: statusOf(a.qty_after, p.min_qty) })))}`;
     $('#addCode').addEventListener('click', () => addBarcodeFlow(p));
+    $$('[data-unlink]').forEach((b) => b.addEventListener('click', async () => {
+      // Two-step remove (no pop-up): the first press asks, the second press removes.
+      if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'Remove from this part?'; b.classList.add('danger'); return; }
+      try { await api(`/parts/${p.id}/documents/${b.dataset.unlink}`, { method: 'DELETE' }); toast('Removed from this part.'); route(); }
+      catch (e) { toast(e.message, true); }
+    }));
+  };
+
+  /**
+   * Description: Size of a file in words a person reads, e.g. "640 KB" or "2.1 MB".
+   * Parameters:
+   *   1: n - [number] Size in bytes.
+   * Returns: [string] The size.
+   */
+  function fmtSize(n) {
+    if (n < 1024 * 1024) return Math.max(1, Math.round(n / 1024)) + ' KB';
+    return (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  /**
+   * Description: The "Documents and photos" card on the part page: photo thumbnails (click to
+   *   open full size), then manuals, quotes and other files with their type, size and how many
+   *   parts share them, each with Open and Remove. A button opens the attach window.
+   * Parameters:
+   *   1: p - [object] The part, including p.documents from the server.
+   * Returns: [string] HTML for the card.
+   */
+  function documentsSection(p) {
+    const photos = p.documents.filter((d) => d.kind === 'Photo');
+    const files = p.documents.filter((d) => d.kind !== 'Photo');
+    const fileUrl = (d) => `/api/documents/${d.id}/file`;
+    return `<section class="card" style="display:flex;flex-direction:column;gap:12px">
+      <div class="row between"><h2>Documents and photos</h2><a class="btn" href="#/part/${p.id}/attach">+ Attach file or photo</a></div>
+      ${!p.documents.length ? '<div class="muted">Nothing attached yet. Add the manual, a quote, a datasheet or a photo of the part.</div>' : ''}
+      ${photos.length ? `<div class="photos">${photos.map((d) => `<figure>
+          <a href="${fileUrl(d)}" target="_blank" rel="noopener"><img src="${fileUrl(d)}" alt="${esc(d.title)}" loading="lazy"></a>
+          <figcaption>${esc(d.title)} <button class="linkbtn" data-unlink="${d.id}">Remove</button></figcaption></figure>`).join('')}</div>` : ''}
+      ${files.length ? `<div class="tablewrap"><table><tbody>${files.map((d) => `<tr>
+          <td style="width:1%"><span class="badge">${esc(d.kind)}</span></td>
+          <td><a href="${fileUrl(d)}" target="_blank" rel="noopener"><b>${esc(d.title)}</b></a>
+            <div class="muted" style="font-size:13px">${esc(d.filename)} · ${fmtSize(d.size)}${d.part_count > 1 ? ` · on ${d.part_count} parts` : ''}${d.kind === 'Quote' && (d.price || d.valid_until) ? ` · ${esc([d.price, d.valid_until && 'valid until ' + d.valid_until].filter(Boolean).join(', '))}` : ''}</div></td>
+          <td style="text-align:right;white-space:nowrap"><a class="btn" href="${fileUrl(d)}?download=true">Download</a>
+            <button class="btn" data-unlink="${d.id}">Remove</button></td></tr>`).join('')}</tbody></table></div>` : ''}
+    </section>`;
+  }
+
+  /**
+   * Description: Screen: Attach a document or photo to a part. Two tabs: "New file" (drag files
+   *   in or browse, say what they are, then upload) and "Already in the system" (search the
+   *   manuals and quotes other parts already have and tick the ones that also fit this part).
+   *   The same file uploaded twice, even under another name, is linked instead of stored again.
+   *   Address: #/part/ID/attach
+   * Parameters:
+   *   1: id - [string] The part's database ID.
+   * Returns: [Promise] Resolves when drawn.
+   */
+  screens.attach = async (id) => {
+    const p = await api('/parts/' + id);
+    const kinds = ['Photo', 'Manual', 'Quote', 'Datasheet', 'Drawing', 'Invoice', 'Warranty', 'Other'];
+    const st = { tab: 'new', files: [], kind: 'Manual', picked: new Set() };
+    view.innerHTML = `
+      <div class="row between"><div><a href="#/part/${p.id}" style="font-weight:600;text-decoration:none">‹ Back to part</a>
+        <h1>Attach a document or photo</h1><div class="muted">To: ${esc(p.name)} · <span class="mono">${esc(p.part_no)}</span></div></div></div>
+      <div class="chips" role="tablist"><button class="chip on" data-tab="new">New file from this computer</button><button class="chip" data-tab="lib">Already in the system</button></div>
+      <section class="card" id="newTab" style="display:flex;flex-direction:column;gap:14px">
+        <label class="drop" id="drop" for="fileIn">
+          <b>Drag files here</b><span class="muted">or</span><span class="btn">Browse computer or USB stick…</span>
+          <span class="muted" style="font-size:13px">PDF, Word, Excel, pictures, drawings. Up to 200 MB each.</span>
+          <input type="file" id="fileIn" multiple hidden>
+        </label>
+        <div id="picked"></div>
+        <div class="field"><span>What is it?</span><div class="chips" id="kinds">${kinds.map((k) => `<button class="chip" data-kind="${k}">${k}</button>`).join('')}</div></div>
+        <div class="form-grid">
+          <label class="field" id="titleBox">Title <span class="hint">shown on the part page</span><input id="title" placeholder="e.g. VUVG operating instructions"></label>
+          <label class="field quote">Price<input id="price" placeholder="$"></label>
+          <label class="field quote">Valid until<input id="valid" type="date"></label>
+          <label class="field">Your initials<input id="who" class="mono" maxlength="4" style="text-transform:uppercase" value="${esc(store.get('who'))}"></label>
+        </div>
+        <p class="notice error" id="err" hidden></p>
+        <div class="row" style="justify-content:flex-end"><a class="btn" href="#/part/${p.id}">Cancel</a><button class="btn primary" id="upload" disabled>Attach</button></div>
+      </section>
+      <section class="card" id="libTab" hidden style="display:flex;flex-direction:column;gap:12px">
+        <input type="search" id="dq" placeholder="Search documents by name, brand, model or part…">
+        <div class="muted" style="font-size:13px">${p.brand ? `Documents on other ${esc(p.brand)} parts are listed first.` : 'Documents other parts already have.'}</div>
+        <div id="docList"></div>
+        <div class="row" style="justify-content:flex-end"><a class="btn" href="#/part/${p.id}">Cancel</a><button class="btn primary" id="link" disabled>Attach</button></div>
+      </section>`;
+    const showErr = (m) => { $('#err').textContent = m; $('#err').hidden = !m; };
+
+    /**
+     * Description: Redraws the New file tab after a change: the chosen files, the selected
+     *   kind, the quote fields (only for quotes), the title box (only for a single file) and
+     *   the button wording.
+     * Parameters: None.
+     * Returns: Nothing.
+     */
+    function paintNew() {
+      $$('#kinds .chip').forEach((c) => c.classList.toggle('on', c.dataset.kind === st.kind));
+      $$('.quote').forEach((el) => { el.hidden = st.kind !== 'Quote'; });
+      $('#titleBox').hidden = st.files.length > 1;
+      $('#picked').innerHTML = st.files.map((f) => `<div class="row" style="gap:8px"><b>${esc(f.name)}</b><span class="muted">${fmtSize(f.size)}</span></div>`).join('');
+      $('#upload').disabled = !st.files.length;
+      $('#upload').textContent = st.files.length > 1 ? `Attach ${st.files.length} files` : 'Attach';
+    }
+    /**
+     * Description: Takes the files the person dropped or browsed to. If they are all pictures,
+     *   "Photo" is chosen for them, and the title is filled from a single file's name.
+     * Parameters:
+     *   1: list - [FileList] The chosen files.
+     * Returns: Nothing.
+     */
+    function takeFiles(list) {
+      st.files = Array.from(list);
+      if (st.files.length && st.files.every((f) => f.type.startsWith('image/'))) st.kind = 'Photo';
+      if (st.files.length === 1 && !$('#title').value) $('#title').value = st.files[0].name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' ');
+      showErr(''); paintNew();
+    }
+    $('#fileIn').addEventListener('change', (e) => takeFiles(e.target.files));
+    const drop = $('#drop');
+    ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+    ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove('over')));
+    drop.addEventListener('drop', (e) => { e.preventDefault(); takeFiles(e.dataTransfer.files); });
+    $$('#kinds .chip').forEach((c) => c.addEventListener('click', () => { st.kind = c.dataset.kind; paintNew(); }));
+    $('#upload').addEventListener('click', async () => {
+      const who = $('#who').value.trim().toUpperCase();
+      if (!who) { showErr('Enter your initials first.'); $('#who').focus(); return; }
+      store.set('who', who);
+      $('#upload').disabled = true; $('#upload').textContent = 'Attaching…';
+      const notes = [];
+      try {
+        for (const f of st.files) {
+          const form = new FormData();
+          form.append('file', f);
+          form.append('kind', st.kind);
+          form.append('title', st.files.length === 1 ? $('#title').value : '');
+          form.append('price', st.kind === 'Quote' ? $('#price').value : '');
+          form.append('valid_until', st.kind === 'Quote' ? $('#valid').value : '');
+          form.append('who', who);
+          const r = await fetch(`/api/parts/${p.id}/documents`, { method: 'POST', body: form });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(`${f.name}: ${data.error || 'Error ' + r.status}`);
+          if (data.existing) notes.push(`${f.name} was already in the system as "${data.document.title}", so it was linked, not saved again.`);
+        }
+        toast(notes.length ? notes.join(' ') : (st.files.length > 1 ? `Attached ${st.files.length} files.` : 'Attached.'), notes.length > 0);
+        go('#/part/' + p.id);
+      } catch (e) { showErr(e.message); paintNew(); }
+    });
+
+    let seq = 0;
+    /**
+     * Description: Loads and draws the "Already in the system" list for the search words, with
+     *   a tick box on each document. Ticked documents stay ticked while searching.
+     * Parameters: None.
+     * Returns: [Promise] Resolves when drawn.
+     */
+    async function loadLib() {
+      const my = ++seq;
+      const docs = await api(`/documents?part_id=${p.id}&q=${encodeURIComponent($('#dq').value)}`);
+      if (my !== seq) return;
+      $('#docList').innerHTML = !docs.length ? '<div class="muted">No matching documents yet. Use "New file from this computer".</div>'
+        : `<div class="tablewrap">${docs.map((d) => `<label class="docpick${st.picked.has(d.id) ? ' on' : ''}">
+            <input type="checkbox" data-doc="${d.id}" ${st.picked.has(d.id) ? 'checked' : ''}>
+            <span><b>${esc(d.title)}</b><br><span class="muted" style="font-size:13px">${esc(d.kind)} · ${fmtSize(d.size)} · on ${d.part_count} part${d.part_count === 1 ? '' : 's'}${d.parts_text ? ': ' + esc(d.parts_text.split(' | ').map((x) => x.trim()).slice(0, 3).join(', ')) : ''}</span></span></label>`).join('')}</div>`;
+      $$('[data-doc]').forEach((cb) => cb.addEventListener('change', () => {
+        const n = Number(cb.dataset.doc);
+        if (cb.checked) st.picked.add(n); else st.picked.delete(n);
+        cb.closest('label').classList.toggle('on', cb.checked);
+        $('#link').disabled = !st.picked.size;
+        $('#link').textContent = st.picked.size > 1 ? `Attach ${st.picked.size} documents` : 'Attach';
+      }));
+    }
+    let t;
+    $('#dq').addEventListener('input', () => { clearTimeout(t); t = setTimeout(loadLib, 150); });
+    $('#link').addEventListener('click', async () => {
+      try { await api(`/parts/${p.id}/documents/link`, { body: { document_ids: [...st.picked] } }); toast('Attached.'); go('#/part/' + p.id); }
+      catch (e) { toast(e.message, true); }
+    });
+    $$('[data-tab]').forEach((c) => c.addEventListener('click', () => {
+      st.tab = c.dataset.tab;
+      $$('[data-tab]').forEach((x) => x.classList.toggle('on', x === c));
+      $('#newTab').hidden = st.tab !== 'new'; $('#libTab').hidden = st.tab !== 'lib';
+      if (st.tab === 'lib') { loadLib(); $('#dq').focus(); }
+    }));
+    paintNew();
   };
 
   /**
@@ -839,6 +1024,7 @@
       else if (parts[0] === 'part' && parts[2] === 'out') { nav = 'library'; await screens.move(parts[1], 'out'); }
       else if (parts[0] === 'part' && parts[2] === 'print') { nav = 'library'; await screens.print(parts[1], params); }
       else if (parts[0] === 'print-queue') { nav = ''; await screens.printQueue(); }
+      else if (parts[0] === 'part' && parts[2] === 'attach') { nav = 'library'; await screens.attach(parts[1]); }
       else if (parts[0] === 'part' && parts[2] === 'in') { nav = 'library'; await screens.move(parts[1], 'in'); }
       else if (parts[0] === 'part') { nav = 'library'; await screens.part(parts[1]); }
       else if (parts[0] === 'unknown') { nav = ''; await screens.unknown(decodeURIComponent(parts.slice(1).join('/'))); }
